@@ -69,11 +69,25 @@ pub fn set_encodings(encodings: &[Encoding]) -> Vec<u8> {
 }
 
 pub fn framebuffer_update_request(incremental: bool, width: u16, height: u16) -> [u8; 10] {
+    framebuffer_update_request_rect(
+        incremental,
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+    )
+}
+
+pub fn framebuffer_update_request_rect(incremental: bool, rect: Rect) -> [u8; 10] {
     let mut out = [0u8; 10];
     out[0] = 3; // FramebufferUpdateRequest
     out[1] = u8::from(incremental);
-    out[6..8].copy_from_slice(&width.to_be_bytes());
-    out[8..10].copy_from_slice(&height.to_be_bytes());
+    out[2..4].copy_from_slice(&rect.x.to_be_bytes());
+    out[4..6].copy_from_slice(&rect.y.to_be_bytes());
+    out[6..8].copy_from_slice(&rect.width.to_be_bytes());
+    out[8..10].copy_from_slice(&rect.height.to_be_bytes());
     out
 }
 

@@ -35,7 +35,7 @@ pub enum MiscStatus {
     PasteboardChanged,
     PasteboardDataNeeded,
     SessionChanged,
-    Other,
+    Other(u16),
 }
 
 /// Apple Screen Sharing (`RFB 003.889`) swaps pointer button bits 1 and 2
@@ -107,7 +107,7 @@ pub async fn read_misc_status<R: AsyncRead + Unpin>(
     let size = usize::from(reader.read_u16().await.map_err(SessionError::from_io)?);
     if size < 4 {
         skip_bytes(reader, size).await?;
-        return Ok(MiscStatus::Other);
+        return Ok(MiscStatus::Other(0));
     }
     let _flags = reader.read_u16().await.map_err(SessionError::from_io)?;
     let status = reader.read_u16().await.map_err(SessionError::from_io)?;
@@ -116,7 +116,7 @@ pub async fn read_misc_status<R: AsyncRead + Unpin>(
         2 => MiscStatus::PasteboardChanged,
         3 => MiscStatus::PasteboardDataNeeded,
         11 => MiscStatus::SessionChanged,
-        _ => MiscStatus::Other,
+        other => MiscStatus::Other(other),
     })
 }
 
@@ -141,6 +141,12 @@ pub async fn read_clipboard<R: AsyncRead + Unpin>(
         || compressed > MAX_COMPRESSED
         || uncompressed > MAX_PASTEBOARD
     {
+        tracing::debug!(
+            is_promise,
+            uncompressed,
+            compressed,
+            "skipping Apple pasteboard frame"
+        );
         skip_bytes(reader, compressed).await?;
         return Ok(None);
     }
@@ -382,7 +388,7 @@ mod tests {
         let mut heartbeat: &[u8] = &[0, 0, 4, 0, 1, 0, 12];
         assert_eq!(
             read_misc_status(&mut heartbeat).await.unwrap(),
-            MiscStatus::Other
+            MiscStatus::Other(12)
         );
     }
 

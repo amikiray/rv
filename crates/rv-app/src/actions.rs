@@ -16,6 +16,7 @@ actions!(
         QuitApp,
         SessionFullscreen,
         SessionScaleCycle,
+        SessionRefresh,
         SessionCad,
         SessionDisconnect,
         SessionToggleToolbar,

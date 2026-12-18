@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -37,6 +37,9 @@ pub struct SessionOptions {
 /// Delay between pushing local clipboard text to the remote and injecting the
 /// paste shortcut so macOS `pboard` / Extended Clipboard commits first.
 const PASTE_AFTER_CLIPBOARD_SYNC: Duration = Duration::from_millis(100);
+/// If a session window returns to the foreground after this long without a
+/// frame, request a full non-incremental refresh to unstick stalled streams.
+const REACTIVATE_REFRESH_AFTER: Duration = Duration::from_secs(2);
 
 /// Pixels of scroll per RFB wheel click. One notch of a mouse wheel is one
 /// line, which GPUI reports as this many pixels; trackpads accumulate.
@@ -297,6 +300,8 @@ pub struct SessionView {
     buttons: u8,
     wheel_accum: Point<f32>,
     last_generation: u64,
+    last_frame_at: Instant,
+    window_was_active: bool,
     render_image: Option<Arc<RenderImage>>,
     fb_w: u16,
     fb_h: u16,
@@ -340,7 +345,7 @@ impl SessionView {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let cursor_subscriptions = vec![
-            cx.observe_window_activation(window, Self::update_local_cursor),
+            cx.observe_window_activation(window, Self::on_window_activation),
             cx.on_focus(&focus, window, Self::update_local_cursor),
             cx.on_blur(&focus, window, Self::update_local_cursor),
         ];
@@ -387,6 +392,8 @@ impl SessionView {
             buttons: 0,
             wheel_accum: point(0.0, 0.0),
             last_generation: 0,
+            last_frame_at: Instant::now(),
+            window_was_active: window.is_window_active(),
             render_image: None,
             fb_w: 0,
             fb_h: 0,
@@ -400,6 +407,24 @@ impl SessionView {
             local_cursor: local_cursor::LocalCursor::default(),
             _cursor_subscriptions: cursor_subscriptions,
         }
+    }
+
+    fn has_desktop(&self) -> bool {
+        self.phase == Phase::Connected && self.fb_w > 0 && self.fb_h > 0
+    }
+
+    fn on_window_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = window.is_window_active();
+        if active
+            && !self.window_was_active
+            && self.has_desktop()
+            && self.last_frame_at.elapsed() >= REACTIVATE_REFRESH_AFTER
+        {
+            tracing::debug!("window reactivated after frame idle; requesting full refresh");
+            self.handle.refresh();
+        }
+        self.window_was_active = active;
+        self.update_local_cursor(window, cx);
     }
 
     fn update_local_cursor(&mut self, window: &mut Window, _: &mut Context<Self>) {
@@ -448,7 +473,13 @@ impl SessionView {
                     self.status = format!("{width}×{height}").into();
                     self.error = None;
                 }
-                SessionEvent::FrameReady { generation } => frame = Some(generation),
+                SessionEvent::FrameReady { generation } => {
+                    frame = Some(generation);
+                    self.last_frame_at = Instant::now();
+                    if self.status.as_ref() == "Refreshing…" && self.fb_w > 0 && self.fb_h > 0 {
+                        self.status = format!("{}×{}", self.fb_w, self.fb_h).into();
+                    }
+                }
                 SessionEvent::Clipboard(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     self.status = "Clipboard received".into();
@@ -656,6 +687,14 @@ impl SessionView {
         }
     }
 
+    fn refresh_screen(&mut self) {
+        if !self.has_desktop() {
+            return;
+        }
+        self.handle.refresh();
+        self.status = "Refreshing…".into();
+    }
+
     fn send_clipboard(&mut self, cx: &App) {
         if self.view_only() || self.phase != Phase::Connected {
             return;
@@ -714,6 +753,7 @@ impl SessionView {
         self.status = "Connecting…".into();
         self.buttons = 0;
         self.last_generation = 0;
+        self.last_frame_at = Instant::now();
         self.keys = Keyboard::new();
         self.ime_marked = None;
         if let Some(old) = self.render_image.take() {
@@ -856,6 +896,20 @@ impl SessionView {
                         this.set_scale(next, cx);
                         this.focus.focus(window, cx);
                     })),
+            )
+            .child(
+                tool_btn(
+                    "refresh",
+                    gpui_kit_assets::IconName::RefreshCw,
+                    "Refresh screen",
+                    cx.listener(|this, _, window, cx| {
+                        this.refresh_screen();
+                        this.focus.focus(window, cx);
+                        cx.notify();
+                    }),
+                )
+                .debug_selector(|| "refresh-screen".into())
+                .disabled(!self.has_desktop()),
             )
             .child(toolbar_sep())
             .child(
@@ -1125,6 +1179,20 @@ impl SessionView {
                                         }))
                                 },
                             )),
+                    )
+                    .child(
+                        menu_item(
+                            "m-refresh",
+                            gpui_kit_assets::IconName::RefreshCw,
+                            "Refresh screen",
+                            cx.listener(|this, _, window, cx| {
+                                this.show_menu = false;
+                                this.refresh_screen();
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .disabled(!self.has_desktop()),
                     )
                     .child(
                         menu_item(
@@ -1525,6 +1593,10 @@ impl Render for SessionView {
             .on_action(cx.listener(|this, _: &SessionDisconnect, _, cx| this.disconnect(cx)))
             .on_action(cx.listener(|this, _: &SessionClose, window, cx| {
                 this.close_window(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SessionRefresh, _, cx| {
+                this.refresh_screen();
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SessionCad, _, cx| {
                 this.send_cad();

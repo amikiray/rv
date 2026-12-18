@@ -573,3 +573,96 @@ fn offscreen_copy_and_paste_buttons_adapt_to_remote_platform(cx: &mut TestAppCon
     let still_focused = cx.update(|window, cx| view.read(cx).focus.is_focused(window));
     assert!(still_focused);
 }
+
+#[gpui::test]
+fn offscreen_refresh_button_works_in_view_only_and_restores_status(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, true);
+    let _ = commands(&mut peer);
+
+    click(cx, "refresh-screen");
+    assert_eq!(commands(&mut peer), [SessionCommand::Refresh]);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.status.as_ref(), "Refreshing…");
+    });
+
+    peer.events
+        .send(SessionEvent::FrameReady { generation: 2 })
+        .unwrap();
+    view.update(cx, |view, cx| view.pump(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.status.as_ref(), "800×400");
+    });
+    let still_focused = cx.update(|window, cx| view.read(cx).focus.is_focused(window));
+    assert!(still_focused);
+}
+
+#[gpui::test]
+fn offscreen_window_reactivation_refreshes_only_after_frame_idle(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+
+    // Quick deactivate/reactivate while frames are fresh must not send Refresh.
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(commands(&mut peer).is_empty());
+
+    // After frame idle past the threshold, reactivating must request a full refresh.
+    cx.deactivate_window();
+    view.update(cx, |view, _| {
+        view.last_frame_at = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert_eq!(commands(&mut peer), [SessionCommand::Refresh]);
+}
+
+#[gpui::test]
+fn offscreen_empty_desktop_disables_refresh_until_restored(cx: &mut TestAppContext) {
+    let (view, cx, mut peer) = setup(cx, false);
+    let _ = commands(&mut peer);
+
+    // Simulate DesktopSize(0, 0): framebuffer becomes empty and status updates.
+    view.read_with(cx, |view, _| {
+        view.handle.framebuffer.lock().unwrap().resize(0, 0);
+    });
+    peer.events
+        .send(SessionEvent::FrameReady { generation: 2 })
+        .unwrap();
+    peer.events
+        .send(SessionEvent::Status("Waiting for remote desktop…".into()))
+        .unwrap();
+    view.update(cx, |view, cx| view.pump(cx));
+    cx.run_until_parked();
+
+    view.read_with(cx, |view, _| {
+        assert_eq!((view.fb_w, view.fb_h), (0, 0));
+        assert_eq!(view.status.as_ref(), "Waiting for remote desktop…");
+    });
+
+    // Manual refresh and reactivation must not send Refresh or clobber status while 0×0.
+    view.update(cx, |view, _| view.refresh_screen());
+    cx.deactivate_window();
+    view.update(cx, |view, _| {
+        view.last_frame_at = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(commands(&mut peer).is_empty());
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.status.as_ref(), "Waiting for remote desktop…");
+    });
+
+    // Once a non-zero desktop returns, refresh works again.
+    peer.events
+        .send(SessionEvent::Connected {
+            width: 800,
+            height: 400,
+        })
+        .unwrap();
+    view.update(cx, |view, cx| view.pump(cx));
+    cx.run_until_parked();
+    view.update(cx, |view, _| view.refresh_screen());
+    assert_eq!(commands(&mut peer), [SessionCommand::Refresh]);
+}

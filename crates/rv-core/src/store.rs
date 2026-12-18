@@ -63,6 +63,10 @@ impl StorePaths {
     pub fn thumb_path(&self, id: ConnectionId) -> PathBuf {
         self.thumbs.join(format!("{id}.png"))
     }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.root.join("rv.log")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

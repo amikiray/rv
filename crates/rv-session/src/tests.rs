@@ -775,3 +775,495 @@ fn vnc_auth_and_extended_clipboard_round_trip() {
     server.join().unwrap();
     handle.close();
 }
+
+fn fast_timeouts() -> crate::session::SessionTimeouts {
+    crate::session::SessionTimeouts {
+        refresh_every: Duration::from_millis(10),
+        refresh_keepalive: Duration::from_millis(60),
+        message_read_timeout: Duration::from_millis(120),
+        input_stall_threshold: Duration::from_millis(90),
+        idle_probe_interval: Duration::from_millis(140),
+        probe_timeout: Duration::from_millis(140),
+    }
+}
+
+fn write_raw_rect(sock: &mut TcpStream, x: u16, y: u16, w: u16, h: u16, bgra: [u8; 4]) {
+    sock.write_all(&[0, 0]).unwrap();
+    write_u16(sock, 1);
+    write_u16(sock, x);
+    write_u16(sock, y);
+    write_u16(sock, w);
+    write_u16(sock, h);
+    write_u32(sock, 0);
+    sock.write_all(&bgra.repeat(usize::from(w) * usize::from(h)))
+        .unwrap();
+    sock.flush().unwrap();
+}
+
+fn write_desktop_size(sock: &mut TcpStream, w: u16, h: u16) {
+    sock.write_all(&[0, 0]).unwrap();
+    write_u16(sock, 1);
+    write_u16(sock, 0);
+    write_u16(sock, 0);
+    write_u16(sock, w);
+    write_u16(sock, h);
+    sock.write_all(&crate::Encoding::DesktopSize.code().to_be_bytes())
+        .unwrap();
+    sock.flush().unwrap();
+}
+
+/// Regression: a server that stops transmitting mid-message must fail with a
+/// timeout error instead of hanging the session silently forever.
+#[test]
+fn mid_message_stall_times_out_instead_of_freezing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        rfb_handshake(&mut sock, 8, 8, b"stall-mid");
+        // Send FramebufferUpdate header promising 1 rectangle, then stall.
+        sock.write_all(&[0, 0, 0, 1]).unwrap();
+        sock.flush().unwrap();
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let handle = SessionHandle::spawn_with_timeouts(request_for(port), fast_timeouts());
+    let mut saw_timeout = false;
+    let mut saw_disconnected = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !(saw_timeout && saw_disconnected) {
+        for ev in handle.drain() {
+            match ev {
+                SessionEvent::Error(msg) if msg.contains("timed out") => saw_timeout = true,
+                SessionEvent::Disconnected => saw_disconnected = true,
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_timeout, "expected mid-message timeout error");
+    assert!(saw_disconnected, "expected disconnect event after timeout");
+    let _ = done_tx.send(());
+    handle.close();
+    let _ = server.join();
+}
+
+/// Closing a session while a server is stalled mid-message must interrupt the
+/// worker immediately rather than waiting for the full mid-message read timeout.
+#[test]
+fn close_interrupts_stalled_mid_message_read_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        rfb_handshake(&mut sock, 8, 8, b"stall-close");
+        sock.write_all(&[0, 0, 0, 1]).unwrap();
+        sock.flush().unwrap();
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let mut timeouts = fast_timeouts();
+    timeouts.message_read_timeout = Duration::from_secs(10);
+    let handle = SessionHandle::spawn_with_timeouts(request_for(port), timeouts);
+    assert!(wait_for(&handle, Duration::from_secs(2), |e| matches!(
+        e,
+        SessionEvent::Connected { .. }
+    )));
+    thread::sleep(Duration::from_millis(50));
+
+    let started = Instant::now();
+    handle.close();
+    assert!(
+        wait_for(&handle, Duration::from_secs(2), |e| matches!(
+            e,
+            SessionEvent::Disconnected
+        )),
+        "expected immediate disconnect on close"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "close waited for read timeout: {:?}",
+        started.elapsed()
+    );
+    let _ = done_tx.send(());
+    let _ = server.join();
+}
+
+/// Manual Refresh sends an immediate non-incremental request, and input with no
+/// frame response escalates from incremental keepalives to a full refresh.
+#[test]
+fn manual_refresh_and_input_stall_send_non_incremental_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (req_tx, req_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        rfb_handshake(&mut sock, 8, 8, b"refresh");
+        sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut non_inc_count = 0usize;
+        loop {
+            let mut typ = [0u8; 1];
+            if sock.read_exact(&mut typ).is_err() {
+                break;
+            }
+            match typ[0] {
+                0 => {
+                    let _ = read_exact(&mut sock, 19);
+                }
+                2 => {
+                    let _ = read_exact(&mut sock, 1);
+                    let n = u16::from_be_bytes(read_exact(&mut sock, 2).try_into().unwrap());
+                    let _ = read_exact(&mut sock, usize::from(n) * 4);
+                }
+                3 => {
+                    let body = read_exact(&mut sock, 9);
+                    let inc = body[0] != 0;
+                    let x = u16::from_be_bytes([body[1], body[2]]);
+                    let y = u16::from_be_bytes([body[3], body[4]]);
+                    let w = u16::from_be_bytes([body[5], body[6]]);
+                    let h = u16::from_be_bytes([body[7], body[8]]);
+                    if !inc {
+                        non_inc_count += 1;
+                        let _ = req_tx.send((x, y, w, h));
+                        write_raw_rect(&mut sock, x, y, w, h, [10, 20, 30, 255]);
+                        if non_inc_count >= 3 {
+                            break;
+                        }
+                    }
+                }
+                4 => {
+                    let _ = read_exact(&mut sock, 7);
+                }
+                5 => {
+                    let _ = read_exact(&mut sock, 5);
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let mut timeouts = fast_timeouts();
+    timeouts.idle_probe_interval = Duration::from_secs(10);
+    let handle = SessionHandle::spawn_with_timeouts(request_for(port), timeouts);
+    // 1. Initial non-incremental request from handshake.
+    assert_eq!(
+        req_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        (0, 0, 8, 8)
+    );
+    assert!(wait_for(&handle, Duration::from_secs(2), |e| matches!(
+        e,
+        SessionEvent::FrameReady { .. }
+    )));
+
+    // 2. Manual Refresh triggers a full non-incremental request immediately.
+    handle.refresh();
+    assert_eq!(
+        req_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (0, 0, 8, 8)
+    );
+    assert!(wait_for(&handle, Duration::from_secs(2), |e| matches!(
+        e,
+        SessionEvent::FrameReady { .. }
+    )));
+
+    // 3. Key input with no incremental frame escalates to a full refresh after
+    //    `input_stall_threshold`.
+    handle.key(u32::from(b'x'), true);
+    assert_eq!(
+        req_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (0, 0, 8, 8)
+    );
+    assert!(wait_for(&handle, Duration::from_secs(2), |e| matches!(
+        e,
+        SessionEvent::FrameReady { .. }
+    )));
+
+    handle.close();
+    let _ = server.join();
+}
+
+/// An idle session probes liveness with a 1×1 non-incremental request: a
+/// healthy static server stays connected while a wedged server disconnects with
+/// a clear error.
+#[test]
+fn idle_liveness_probe_keeps_static_screen_alive_and_catches_wedged_server() {
+    // Healthy static screen: answers 1×1 non-incremental probe, ignores incremental.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (probe_tx, probe_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            rfb_handshake(&mut sock, 8, 8, b"static");
+            sock.set_read_timeout(Some(Duration::from_secs(3))).ok();
+            loop {
+                let mut typ = [0u8; 1];
+                if sock.read_exact(&mut typ).is_err() {
+                    break;
+                }
+                match typ[0] {
+                    0 => {
+                        let _ = read_exact(&mut sock, 19);
+                    }
+                    2 => {
+                        let _ = read_exact(&mut sock, 1);
+                        let n = u16::from_be_bytes(read_exact(&mut sock, 2).try_into().unwrap());
+                        let _ = read_exact(&mut sock, usize::from(n) * 4);
+                    }
+                    3 => {
+                        let body = read_exact(&mut sock, 9);
+                        let inc = body[0] != 0;
+                        let x = u16::from_be_bytes([body[1], body[2]]);
+                        let y = u16::from_be_bytes([body[3], body[4]]);
+                        let w = u16::from_be_bytes([body[5], body[6]]);
+                        let h = u16::from_be_bytes([body[7], body[8]]);
+                        if !inc {
+                            if (w, h) == (1, 1) {
+                                let _ = probe_tx.send((x, y, w, h));
+                            }
+                            write_raw_rect(&mut sock, x, y, w, h, [1, 2, 3, 255]);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let handle = SessionHandle::spawn_with_timeouts(request_for(port), fast_timeouts());
+        // Wait for two consecutive 1×1 probes to confirm the idle stream stays up.
+        assert_eq!(
+            probe_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (0, 0, 1, 1)
+        );
+        assert_eq!(
+            probe_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (0, 0, 1, 1)
+        );
+        assert!(
+            !handle
+                .drain()
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Error(_) | SessionEvent::Disconnected)),
+            "healthy static screen must not disconnect"
+        );
+        handle.close();
+        let _ = server.join();
+    }
+
+    // Wedged server: ignores every update request after initial frame.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            rfb_handshake(&mut sock, 8, 8, b"wedged");
+            write_raw_rect(&mut sock, 0, 0, 8, 8, [5, 6, 7, 255]);
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let handle = SessionHandle::spawn_with_timeouts(request_for(port), fast_timeouts());
+        assert!(
+            wait_for(&handle, Duration::from_secs(3), |e| matches!(
+                e,
+                SessionEvent::Error(msg) if msg.contains("stopped sending screen updates")
+            )),
+            "wedged server must fail after probe timeout"
+        );
+        let _ = done_tx.send(());
+        handle.close();
+        let _ = server.join();
+    }
+}
+
+/// A transient 0×0 DesktopSize reports waiting status without tripping probe
+/// timeouts and resumes cleanly once a non-zero desktop size returns.
+#[test]
+fn empty_desktop_size_reports_waiting_and_resumes_on_restore() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (restore_tx, restore_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        rfb_handshake(&mut sock, 8, 8, b"resize-zero");
+        write_raw_rect(&mut sock, 0, 0, 8, 8, [1, 2, 3, 255]);
+        write_desktop_size(&mut sock, 0, 0);
+        if restore_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+            write_desktop_size(&mut sock, 12, 6);
+            write_raw_rect(&mut sock, 0, 0, 12, 6, [9, 8, 7, 255]);
+        }
+        thread::sleep(Duration::from_millis(100));
+    });
+
+    let handle = SessionHandle::spawn_with_timeouts(request_for(port), fast_timeouts());
+    assert!(
+        wait_for(&handle, Duration::from_secs(3), |e| matches!(
+            e,
+            SessionEvent::Status(s) if s.contains("Waiting for remote desktop")
+        )),
+        "expected waiting status on 0x0 DesktopSize"
+    );
+    // Stay at 0×0 longer than probe_timeout + idle_probe_interval without error.
+    thread::sleep(Duration::from_millis(350));
+    assert!(
+        !handle
+            .drain()
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Error(_) | SessionEvent::Disconnected)),
+        "0x0 desktop wait must not time out"
+    );
+
+    restore_tx.send(()).unwrap();
+    assert!(
+        wait_for(&handle, Duration::from_secs(3), |e| matches!(
+            e,
+            SessionEvent::Connected {
+                width: 12,
+                height: 6
+            }
+        )),
+        "expected session to resume after non-zero DesktopSize"
+    );
+    handle.close();
+    let _ = server.join();
+}
+
+/// Regression: `SessionView::disconnect` queues key-up releases right before
+/// `handle.close()`. Even if the server is stalled mid-message, the close path
+/// must flush queued key-ups before shutting down so remote modifiers don't stick.
+#[test]
+fn close_flushes_queued_key_ups_even_while_stalled_mid_message() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (key_tx, key_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        rfb_handshake(&mut sock, 8, 8, b"close-keys");
+        // Stall mid-message right after sending the FramebufferUpdate header.
+        sock.write_all(&[0, 0, 0, 1]).unwrap();
+        sock.flush().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        loop {
+            let mut typ = [0u8; 1];
+            if sock.read_exact(&mut typ).is_err() {
+                break;
+            }
+            match typ[0] {
+                0 => {
+                    let _ = read_exact(&mut sock, 19);
+                }
+                2 => {
+                    let _ = read_exact(&mut sock, 1);
+                    let n = u16::from_be_bytes(read_exact(&mut sock, 2).try_into().unwrap());
+                    let _ = read_exact(&mut sock, usize::from(n) * 4);
+                }
+                3 => {
+                    let _ = read_exact(&mut sock, 9);
+                }
+                4 => {
+                    let b = read_exact(&mut sock, 7);
+                    let keysym = u32::from_be_bytes(b[3..7].try_into().unwrap());
+                    let _ = key_tx.send((keysym, b[0] == 1));
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let mut timeouts = fast_timeouts();
+    timeouts.message_read_timeout = Duration::from_secs(10);
+    let handle = SessionHandle::spawn_with_timeouts(request_for(port), timeouts);
+    assert!(wait_for(&handle, Duration::from_secs(2), |e| matches!(
+        e,
+        SessionEvent::Connected { .. }
+    )));
+    thread::sleep(Duration::from_millis(50));
+
+    let started = Instant::now();
+    handle.key(0xffe1, false);
+    handle.close();
+
+    assert_eq!(
+        key_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (0xffe1, false),
+        "queued key-up must flush before shutdown"
+    );
+    assert!(wait_for(&handle, Duration::from_secs(2), |e| matches!(
+        e,
+        SessionEvent::Disconnected
+    )));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let _ = server.join();
+}
+
+/// Regression: if the idle probe deadline arrives while user input is still
+/// unanswered, escalate to a full-screen refresh rather than a 1×1 probe so
+/// the 1×1 reply cannot silently clear pending input recovery.
+#[test]
+fn idle_probe_with_pending_input_escalates_to_full_refresh() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (req_tx, req_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        rfb_handshake(&mut sock, 8, 8, b"idle-input");
+        sock.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let mut non_inc = 0usize;
+        loop {
+            let mut typ = [0u8; 1];
+            if sock.read_exact(&mut typ).is_err() {
+                break;
+            }
+            match typ[0] {
+                0 => {
+                    let _ = read_exact(&mut sock, 19);
+                }
+                2 => {
+                    let _ = read_exact(&mut sock, 1);
+                    let n = u16::from_be_bytes(read_exact(&mut sock, 2).try_into().unwrap());
+                    let _ = read_exact(&mut sock, usize::from(n) * 4);
+                }
+                3 => {
+                    let body = read_exact(&mut sock, 9);
+                    let inc = body[0] != 0;
+                    let w = u16::from_be_bytes([body[5], body[6]]);
+                    let h = u16::from_be_bytes([body[7], body[8]]);
+                    if !inc {
+                        non_inc += 1;
+                        let _ = req_tx.send((w, h));
+                        write_raw_rect(&mut sock, 0, 0, w, h, [1, 2, 3, 255]);
+                        if non_inc >= 2 {
+                            break;
+                        }
+                    }
+                }
+                4 => {
+                    let _ = read_exact(&mut sock, 7);
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let mut timeouts = fast_timeouts();
+    timeouts.idle_probe_interval = Duration::from_millis(120);
+    timeouts.input_stall_threshold = Duration::from_secs(5);
+    let handle = SessionHandle::spawn_with_timeouts(request_for(port), timeouts);
+    assert_eq!(req_rx.recv_timeout(Duration::from_secs(2)).unwrap(), (8, 8));
+    assert!(wait_for(&handle, Duration::from_secs(2), |e| matches!(
+        e,
+        SessionEvent::FrameReady { .. }
+    )));
+
+    // Send input before `idle_probe_interval` elapses.
+    handle.key(u32::from(b'k'), true);
+    assert_eq!(
+        req_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (8, 8),
+        "idle probe with pending input must request full desktop, not 1x1"
+    );
+    handle.close();
+    let _ = server.join();
+}

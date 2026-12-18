@@ -27,10 +27,12 @@ impl SessionError {
     }
 
     pub fn from_io(err: io::Error) -> Self {
-        if err.kind() == io::ErrorKind::UnexpectedEof {
-            Self::Message("The server closed the connection".into())
-        } else {
-            Self::Io(err)
+        match err.kind() {
+            io::ErrorKind::UnexpectedEof => {
+                Self::Message("The server closed the connection".into())
+            }
+            io::ErrorKind::TimedOut => Self::Message(format!("Connection timed out: {err}")),
+            _ => Self::Io(err),
         }
     }
 }

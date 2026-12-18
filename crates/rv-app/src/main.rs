@@ -2,6 +2,7 @@
 
 mod actions;
 mod app;
+mod logging;
 mod session_window;
 mod theme;
 
@@ -18,10 +19,13 @@ use gpui_component::{Root, TitleBar};
 use crate::actions::*;
 use crate::app::AddressBookApp;
 
-gpui_kit_assets::icon_assets!(ExtraIcons, [Clipboard, ClipboardCopy, ClipboardPaste]);
+gpui_kit_assets::icon_assets!(
+    ExtraIcons,
+    [Clipboard, ClipboardCopy, ClipboardPaste, RefreshCw]
+);
 
-/// Default GPUI Component icon bundle plus the clipboard icons used in the
-/// session toolbar and menu.
+/// Default GPUI Component icon bundle plus the extra icons (clipboard and
+/// screen refresh) used in the session toolbar and menu.
 struct AppAssets;
 
 impl AssetSource for AppAssets {
@@ -70,12 +74,14 @@ fn run() {
     #[cfg(windows)]
     attach_parent_console();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)),
-        )
-        .init();
+    let log_path = init_logging();
+    let log_file = log_path.as_ref().map(|p| p.display().to_string());
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        log_file = log_file.as_deref(),
+        "RV starting"
+    );
 
     let app = gpui_platform::application().with_assets(AppAssets);
     // The guard removes the notification-area icon after the GPUI loop returns.
@@ -128,6 +134,34 @@ fn run() {
         })
         .detach();
     });
+}
+
+fn init_logging() -> Option<std::path::PathBuf> {
+    use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+    let stderr_layer = fmt::layer().with_writer(std::io::stderr);
+    let log_path = rv_core::StorePaths::default_dir()
+        .ok()
+        .map(|paths| paths.log_path());
+    let (file_layer, opened_path) = match log_path {
+        Some(path) => match logging::RotatingLogWriter::open(path.clone()) {
+            Ok(writer) => (
+                Some(fmt::layer().with_ansi(false).with_writer(writer)),
+                Some(path),
+            ),
+            Err(_) => (None, None),
+        },
+        None => (None, None),
+    };
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(stderr_layer)
+        .with(file_layer)
+        .init();
+    opened_path
 }
 
 fn bind_keys(cx: &mut App) {
@@ -308,6 +342,7 @@ mod tests {
             gpui_kit_assets::IconName::Clipboard,
             gpui_kit_assets::IconName::ClipboardCopy,
             gpui_kit_assets::IconName::ClipboardPaste,
+            gpui_kit_assets::IconName::RefreshCw,
         ] {
             let path = icon.path();
             assert!(
